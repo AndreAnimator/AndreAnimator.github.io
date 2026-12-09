@@ -123,13 +123,574 @@ Alguns outros pontos de destaque:
 - A única coisa que diferencia as migrations de usuárias das que já foram criadas por padrão pelo laravel é esse campo: `$table->enum('role', ['client', 'admin'])->default('client');`, que determina a role do usuário.
 - Nas migrations de Produtos, `$table->foreignId('category_id')->constrained()->restrictOnDelete();` é interessante pois impede que o produto seja excluído se tiver alguma categoria.
 - `$table->integer('stock')->default('0')->unsigned();` é interessante pelo `->unsigned()` que faz com que o valor nunca seja negativo.
+- `$table->foreignId('user_id')->nullable()->constrained()->cascadeOnDelete()->unique();` aqui é interessante pois foi uma das formas que pensei em como tornar o carrinho único pro usuário, usando o ->unique() na chave secundária do usuário faz com que o banco de dados não tenha mais nenhum carrinho com o mesmo usuário. Tem a propriedade ->nullable() pra poder funcionar com carrinhos de visitante.
+- `$table->unique(['cart_id', 'product_id']);` é interessante pois na tabela de relação entre item e carrinho a linha ->unique(['cart_id', 'product_id']) torna seu relacionamento único, ou seja, a relação de carrinho e produto não pode ser duplicada, evitando que futuramente a soma da quantidade de produtos não seja feita.
+- Aporveitando que falei um pouco sobre a tabela de relação de carrinho com produto, um dos requisitos consta que um carrinho não deve ser deletado quando um produto for deletado. `$table->foreignId('product_id')->restrictOnDelete();`. Mas se um carrinho for deletado ele deve deletar todas as relações de produto que ele tinha. `$table->foreignId('cart_id')->cascadeOnDelete();`.
+- Uma das regras de negócio pedidas foi de que o endereço fosse congelado no pagamento da compra. Isso é refletido no banco de dados na tabela de pedidos. Nela criamos linhas que copiam o valor do endereço enviado no pedido, evitando com que a alteração do endereço do cliente altere também o endereço do pedido. Exemplo: `$table->string('shipping_country', 100);`.
+- Várias linhas da tabela de pedido dependem de tempo. A forma que escolhi armazenar foi a seguinte: `$table->dateTime('paid_at', precision: 0)->nullable();`. Por que não timestamps em vez de dateTime? Eles armazenam a data no mesmo formato: '2026–01–15 14:30:00'. Mas há uma pequena diferença que pode ser crucial para o funcionamento do sistema: timestamps não armazena datas que aconteceram antes de 1970-01-01 e depois de 2038-01-19. Esse é o limite de 32bits do unix. Já o dateTime pode armazenar datas de 1000-01-01 à 9999-12-31, garantindo que o sistema não quebre no próximo Y2K que vier!! Não acho que esse meu sisteminha vá funcionar daqui 8 mil anos no futuro mas nunca se sabe né.
+- E o precision 0 em dateTime? É só pra evitar que os segundos fiquem fracionado. Nesse sistema não há necessidade de armazenar data com uma precisão maior do que essa.
 
 ### Seeder
 
-## Models, Responses, Requests
+Essa parte foi uma das partes que eu deleguei pra IA. Criei à mão os seeders dos usuários e um exemplo de cada uma das outras entidades. Depois pedi pra IA popular conforme as exigências dos requisitos: na tabela produtos precisa ser populado 30 produtos distribuídos entre três categorias. Um produto com estoque zero e um produto inativo. Um carrinho de visitante e um carrinho de usuário já populados. Pedidos em status diferentes. Ao menos um carrinho de visitante e um carrinho de usuário já populado. E pedidos em status diferentes. Como vocês vão ver mais pra frente, a refatoração ficou responsável pela IA também pra ver se não deixei algo escapar que pudesse derrubar o código em produção.
+
+Durante a produção de seeders fiquei muito confuso sobre como popular entidades com tabelas relacionais, mas essa dificuldade vou entrar em mais detalhes quando chegar nas models. A forma como resolvi foi ter em mente a ordem em que as tabelas devem ser populadas e fazer uso dos relacionamentos definidos da model para criar a relação.
+
+Durante a apresentação não me lembro de ter nenhuma pergunta específica sobre os seeders.
+
+Quando fui refatorar o código em busca de bugs, depois de ter implementado as principais regras de negócio, algumas coisas foram alteradas (ou melhoradas?) nos meus seeders que acho que é importante notar.
+
+No seeder de endereços temos o seguinte trecho de código:
+
+```php
+foreach ($addresses as $email => $userAddresses) {
+  $user = User::where('email', $email)->firstOrFail();
+
+  foreach ($userAddresses as $address) {
+    Address::firstOrCreate(
+      ['user_id' => $user->id, 'street' => $address['street'], 'number' => $address['number']],
+      Arr::except($address, ['street', 'number'])
+    );
+  }
+}
+```
+
+É fácil de deduzir o que esse código faz. Ele percorre o array de endereços. Pra cada endereço ele verifica se o usuário existe e preenche cada campo do endereço com o valor do array.
+Mas note a separação do em duas partes do array na hora de criar o endereço. Ela foi feita para que o conjunto usuário, rua e número sejam únicos, evitando que endereços sejam duplicados. Isso torna o seeder idempotente: se db:seed for rodado duas vezes o endereço não vai ser duplicado. A primeira parte faz a busca, o laravel procura se aquela combinação existe no banco de dados, se não existir, ele cria o endereço preenchendo o com o resto dos valores.
+
+Em outros seeders é feito a verificação se existe valores no banco de dados, descartando o seeder se existir e não populando o banco novamente. Isso poderia ter sido feito no caso anterior para evitar valores duplicados, mas achei aquela solução interessante de se ter, e também naquele contexto o seeder não iria ser descartado se tivesse um valor duplicado por engano nos valores decididos. Mesmo que a gente garante que isso não ocorra, não vejo mal em se precaver.
+
+A forma como o preenchimento do carrinho foi feita mostra como a tabela relacional foi tratada. Primeiro pegamos os primeiros 4 produtos por ordem de ID que estão ativos, possuem valor maior do que 0 reais e estoque maior do que 10. Depois criamos carrinhos para dois usuários e um visitante, gerando o token de carrinho para cada um deles. Depois populamos os carrinhos de acordo com os 4 produtos que escolhemos. Um desses produtos vai só para o visitante. Outro produto em um dos carrinhos deve chegar na quantidade máxima do estoque do produto. Depois escolhemos um produto inativo para colocar no carrinho de um usuário. A relação `->items()` da model do carrinho é o que permitiu que populassemos sem que usassemos a model do relacionamento, que vamos ver logo em seguide. Isso facilitou pra mim a visualização e o entendimento do código.
+
+o seeder dos pedidos foi mais complicado, pois era necessário realizar o calculo dos pedidos e também remover a quantidade do estoque do produto comprado. Também foi preciso criar uma linha do tempo para os status do pedido. O dia em que o pedido foi feito e o status é pré-definido. Criamos os valores para quando o pedido foi pago adicionando uma hora, quando o pedido foi enviado adicionando um dia a data e quando o pedido chegou adicionando 4 dias a data. Depois é só fazer um match do status e popular o que for preciso de acordo com a ordem de status definido na regras de negócio. O trecho de código ficou assim:
+
+```php
+private function timeline(string $status, $createdAt): array
+{
+  $paidAt = $createdAt->copy()->addHours(1);
+  $sentAt = $createdAt->copy()->addDay();
+  $arrivedAt = $createdAt->copy()->addDays(4);
+
+  return match ($status) {
+    'waiting' => [],
+    'paid' => ['paid_at' => $paidAt],
+    'sent' => ['paid_at' => $paidAt, 'sent_at' => $sentAt],
+    'arrived' => ['paid_at' => $paidAt, 'sent_at' => $sentAt, 'arrived_at' => $arrivedAt],
+    'canceled' => ['cancelled_at' => $createdAt->copy()->addHours(3)],
+  };
+}
+```
+
+Isso tornou o seeder bem extenso mas usa a mesma lógica do carrinho, procura produtos e se aproveita da relação `->items()` pra criar a relação e preencher os campos da tabela de relação. Só não é o seeder mais extenso porque o de produto tem mais 30 produtos definidos.
+
+## Models, Resources, Requests
+
+### Models
+
+Enquanto eu comentava sobre os seeders eu mencionei um pouco sobre as models e agora vou exemplificar o que eu queria dizer com aquilo.
+
+Eu criei as models antes dos seeders, pois os seeders fazem uso das models para popularem o banco.
+
+Para as tabelas relacionais primeiramente eu tentei fazer uso do "pivot", mas funcionaria só se as tabelas relacionais tivessem poucos campos para serem preenchidos. O uso do pivot é mais ou menos assim:
+
+```php
+return $this->belongsToMany(Role::class)
+    ->wherePivot('approved', 1);
+```
+
+Isso me incomodou porque eu só saberia os valores dos atributos do pivot só quando eu fosse acessá-lo ou alterá-lo. Eu ia facilmente ficar confuso e perdido enquanto escrevia o código. Por causa disso, eu resolvi criar uma model separada para cada relação. Eles funcionam quase como uma entidade própria, ao meu ver não tem tanta necessidade criá-las como pivot. E também é mais fácil de ler na hora de acessar um dado da relação, que nem o `->item()` que eu mencionei nos seeders.
+No exemplo da relação da tabela carrinho e produtos a definição da model fica assim:
+
+```php
+class CartItem extends Model
+{
+  use HasFactory;
+
+  protected $fillable = [
+    'cart_id',
+    'product_id',
+    'quantity',
+  ];
+
+  public function product(): BelongsTo
+  {
+    return $this->belongsTo(Product::class);
+  }
+
+  public function cart(): BelongsTo
+  {
+    return $this->belongsTo(Cart::class);
+  }
+}
+```
+
+Aí dentro da model de carrinho temos:
+
+```php
+public function items(): HasMany
+  {
+    return $this->hasMany(CartItem::class);
+  }
+```
+
+É justamente essa função que usamos no seeder para criar os items do carrinho. `->items()`.
+
+Não teve nenhuma pergunta específica sobre as models durante a apresentação, que eu me lembre.
+
+Um coisa interessante de se notar é os valores padrões que um campo pode ter. Se você não preencher na model, você cria o objeto no banco mas ele não é preenchido logo de cara, ou seja, se você fizer uso desse objeto depois de tê-lo criado, o campo com o valor padrão vai estar nulo. Isso foi importante de ser corrigido pois afeta o cadastro. O usuário tme um valor padrão no cadastro, o seu papel é preenchido como cliente por padrão no banco de dados. Mas no front, quando somos cadastrados, precisamos saber se o usuário que foi criado para criar a sessão. Se o campo de papel for nulo, não sabemos se o usuário criado é cliente ou administrador, sendo assim um bug.
+
+Para resolver isso foi só preciso preencher esse campo com valor padrão na model:
+
+```php
+protected $attributes = [
+  'role' => 'client',
+];
+```
+
+### Resources
+
+Resources definie a forma que queremos que uma resposta saia do servidor. Quais atributos são visiveis e qual a devida formatação.
+Eu usei resource para maioria das respostas dos controllers. Eu só não usei nas do carrinho, oopsie.
+
+Única coisa de notável é como fazemos o resource para o carrinho ter os items juntos no resource. Nesse caso, precisamos de um resource dos Items do carrinho e depois instanciamos esse resource dentro do resource do Carrinho para podermos ver todos os items. Podemos visualizar isso melhor na seguinte linha: `'items' => OrderItemResource::collection($this->whenLoaded('items')),`.
+
+Eu não sei dizer se isso conta como Eager Loading ou não.
+
+### Requests
+
+As requests são a formatação do que pode ser enviado para o servidor. É o que pode ser permitido numa requisição para o servidor. A formatação dos dados vai seguir a mesma regra do banco de dados. Como exemplo: `'email' => ['required', 'email', 'max:255', 'unique:users,email'],`. Precisamos que o email seja único para caad usuário, assim como ele não pode ultrapassar o tamanho de 255 e ele tem que ter um formato correto de um email, não pode ser nulo também.
+
+Pontos a se notar: como que eu faria para atribuir um valor ao campo de uma requisição? Pense, na hora que fazemos uma Requests para criar um pedido queremos que o ID do usuário do pedido seja o ID do usuário da request.
+
+Fazemos isso com o método prepareForValidation(), onde juntamos o valor do ID com o resto do array da seguinte forma:
+
+```php
+protected function prepareForValidation()
+{
+  $this->merge([
+    'user_id' => $this->user()->id,
+  ]);
+}
+```
+
+Com o método já pronto da formRequest ele roda essa função antes da validação! Sem contar que como formRequest "extende" Request podemos reaproveitar o método para acessar o usuário da requisição: `->user()` e com isso acessamos o atributo id do usuário `->id`.
+Talvez seja gambiarra, mas eu fiquei muito alegre quando descobri que esse método existia.
 
 ## Services, Controllers, Routes
 
+### Services
+
+Aqui foi onde as principais regras de negócio foram implementadas.
+
+Não vou entrar muito em detalhes nas services de Categoria, Endereço, e Produto, pois são CRUDs simples.
+
+Só vale notar que na service de Produto tem a busca pelo produto que possui uma lógica diferenciada.
+
+```php
+public function listAll(string $column_name = 'name', string $order = 'asc', ?int $category, ?string $search, bool $is_admin = FALSE): \Illuminate\Contracts\Pagination\LengthAwarePaginator
+{
+  $perpage = 4;
+
+  $query = Product::with('category');
+  if(!$is_admin) {
+    $query->where('active', 1);
+  }
+  if ($category) {
+    $query->where('category_id', $category);
+  }
+  if ($search) {
+    $query->whereLike('name', "%$search%", caseSensitive: false);
+  }
+  $query->orderBy($column_name, $order);
+
+  return $query->paginate($perpage);
+}
+```
+
+Eu não usei o Resource de produto justamente por causa dessa função. Como eu queria usar o paginator, o que é retornado não era processado pela Resource e não fui atras de investigar como usar com resource...
+
+Explicando, temos vários parâmetros de busca e ordenação que um cliente ou administrador pode fazer. Primeiro definimos quantos produtos vão ser mostrados pela paginação, nesse caso são 4. Depois preparamos a query que vamos fazer para o banco de dados. Como esse método é reaproveitado tanto pelo Administrador quanto pelo Cliente. Se ele não for administrador, precisamos que os produtos estejam ativos. Depois, se alguma categoria for informada, filtramos para retonar somente os produtos daquela categoria. A busca sempre vai ser pelo nome, usamos a função like na coluna name para encontrar o produto. A busca é opcional também, pois precisamos poder filtrar baseado nos outros parâmetros somente também. Depois ordenamos tudo o que veio da query. A ordenação tem valor default de asc (ascendente) e a coluna de onde a ordem deve ser feita tem valor padrão 'name'.
+
+#### OrderService
+
+Vou começar pelo pedido pois ele tem uma função igualzinha a que eu fiz para o produto para poder ter paginação, filtragem e busca. Só que em vez de cateogira, filtramos por status. E essa query só roda para o administrador, então não tem por que verificar se é admin ou não. E a coluna padrão para fazer a ordenação é 'created_at', ou seja, é por ordem de criação do pedido.
+
+Foi criado um array com a ordem correta das transições de status que pode ser feita. `Waiting` só pode sair desse status se for ou `paid` ou `canceled`. `paid` só pode sair desse status se for `sent` e assim por diante.
+
+> private const STATUS_TRANSITIONS = [
+> 'waiting' => ['paid', 'canceled'],
+> 'paid' => ['sent'],
+> 'sent' => ['arrived'],
+> 'arrived' => [],
+> 'canceled' => [],
+> ];
+
+Faz-se o uso desse array na função update, que atualiza o status do pedido.
+Para entender melhor, vamos observar o que essa função faz:
+
+```php
+public function update(array $status_array, int $id): Order
+{
+  $status = $status_array['status'];
+
+  return DB::transaction(function () use ($status, $id) {
+    $order = Order::lockForUpdate()->findOrFail($id);
+
+    $allowed = self::STATUS_TRANSITIONS[$order->status] ?? [];
+    if (!in_array($status, $allowed, true)) {
+      throw new ConflictHttpException(
+        "Transição inválida: o pedido está '{$order->status}' e não pode ir para '{$status}'."
+      );
+    }
+
+    $order->status = $status;
+    switch ($status) {
+      case 'paid':
+        $order->paid_at = now();
+        break;
+      case 'sent':
+        $order->sent_at = now();
+        break;
+      case 'arrived':
+        $order->arrived_at = now();
+        break;
+      case 'canceled':
+        $order->cancelled_at = now();
+        $this->restoreStock($order);
+        break;
+    }
+    $order->save();
+
+    return $order;
+  });
+}
+```
+
+O status do parâmetro é um array por cause da Request para mudar o status do pedido. Fazemos uma transação pois isso afeta a quantidade de produtos no estoque se o status for do pedido for cancelado. Ao fazer uma transação não temos perigo de peder os produtos caso algo falhe dentro desse bloco, pois reverte ao estado inicial. Dentro da transação procuramos o pedido, depois pegamos o status do pedido e obtemos quais são os valores possíveis com a variável STATUS_TRANSITIONS. Com esses valores em mãos, verificamos se o status do Request está dentro dos valore permitidos. Se não tiver, lançamos a exceção de Conflito com aviso. Se for um status válido, passamos por switch case para atualizar suas devidas datas e no caso do status ser cancelado, rodamos uma função que fiz para restaurar estoque do produto. Não mostrei o trecho de código dessa função mas ela essencialmente percorre os produtos do pedido e vai aumentando a quantidade no estoque conforme a quantidade desse produto no pedido. Salvamos a alteração no pedido e o retornamos.
+
+Agora vamos observar a função create:
+
+```php
+public function create(array $data, Request $request): Order
+{
+  return DB::transaction(function () use ($data, $request) {
+    $order = Order::create($data);
+    $cart = Cart::where('user_id', $request->user()->id)->lockForUpdate()->first();
+    if (!$cart || $cart->items()->doesntExist()) {
+      throw ValidationException::withMessages([
+        'message' => 'Pedido feito com carrinho vazio/inexistente.'
+      ]);
+    }
+    $cartItems = $cart->items()->with('product')->orderBy('product_id')->get();
+    $subtotal = '0.00';
+    $shippingCost = '10.00';
+
+    foreach ($cartItems as $cartItem) {
+      $product = Product::lockForUpdate()->find($cartItem->product_id);
+      $name = $product?->name ?? "#{$cartItem->product_id}";
+      if ($cartItem->quantity < 1) {
+        throw ValidationException::withMessages([
+          'message' => "Quantidade inválida para \"{$name}\" no carrinho."
+        ]);
+      }
+      if (!$product || !$product->active) {
+        throw ValidationException::withMessages([
+          'message' => "O produto \"{$name}\" está indisponível."
+        ]);
+      }
+      if ($product->stock < $cartItem->quantity) {
+        throw ValidationException::withMessages([
+          'message' => "Estoque insuficiente para \"{$name}\": disponível {$product->stock}, no carrinho {$cartItem->quantity}."
+        ]);
+      }
+      $product->stock -= $cartItem->quantity;
+      $product->save();
+      $lineTotal = bcmul((string) $product->price, (string) $cartItem->quantity, 2);
+      $subtotal = bcadd($subtotal, $lineTotal, 2);
+
+
+      $order->items()->create([
+        'product_id' => $cartItem->product_id,
+        'product_name' => $product->name,
+        'unit_price' => $product->price,
+        'quantity' => $cartItem->quantity,
+      ]);
+    }
+    $order->subtotal = $subtotal;
+    $order->shipping_cost = $shippingCost;
+    $order->total = bcadd($subtotal, $shippingCost, 2);
+    $order->save();
+    $cart->items()->delete();
+    $cart->delete();
+    return $order->load('items');;
+  });
+}
+```
+
+Repare nessa linha de código: `$cartItems = $cart->items()->with('product')->orderBy('product_id')->get();`. O que que esse with faz? Isso é algo que chamamos de eagerLoading e foi perguntado o que faz na apresentação. Eu nao soube responder porque deu um branco feio na hora hehe. MAS ela serve pra evitar de fazer queries desnecessariamente longas. Se não fosse assim, o Lazy Loading, o oposto de Eager Loading, ia fazer com que todos os items fossem buscados e uma query diferente seria feita para cada produto dos items do carrinho. Com eager loading teriamos só duas queries, pois o produto já estaria previamente carregado enquanto percorremos os items.
+
+#### CartService
+
+```php
+public function summary(Cart $cart): array
+{
+  $items = $cart->items()->with('product')->get();
+  $token = $cart->token;
+  $lines = [];
+  $total = 0;
+  $hasUnavailable = false;
+  foreach($items as $item) {
+    $product = $item->product;
+    $available = $product && $product->active && $product->stock > 0;
+    if (!$available) {
+      $hasUnavailable = true;
+    }
+    $subtotal = $available ? $product->price * $item->quantity : 0;
+    $total += $subtotal;
+    $lines[] = [$product->id, $product->name, $product->price, $item->quantity, $subtotal, $available, $item->id];
+  }
+  return [
+    'items' => $lines,
+    'token' => $token,
+    'total' => $total,
+    'hasUnavailableItems' => $hasUnavailable,
+  ];
+}
+```
+
+```php
+public function resolve(?User $user, ?string $token)
+{
+  return $user ? $this->findOrCreateForUser($user) : $this->findOrCreateForVisitor($token);
+}
+```
+
+```php
+public function findOrCreateForUser(User $user): Cart
+{
+  $cart = Cart::where('user_id', $user->id)->first();
+  if ($cart) {
+    return $cart;
+  }
+  try{
+    return Cart::create(['user_id' => $user->id, 'token' => $this->generateToken()]);
+  } catch (UniqueConstraintViolationException) {
+    Cart::where('user_id', $user->id)->firstOrFail();
+  }
+}
+```
+
+```php
+public function findOrCreateForVisitor(?string $token): Cart
+{
+  if (!$token) {
+    return Cart::create(['token' => $this->generateToken(), 'user_id' => null]);
+  }
+
+  $cart = Cart::where('token', $token)->first();
+
+  if (!$cart) {
+    return Cart::create(['token' => $this->generateToken(), 'user_id' => null]);
+  }
+
+  if ($cart->user_id !== null) {
+    return Cart::create(['token' => $this->generateToken(), 'user_id' => null]);
+  }
+
+  return $cart;
+}
+```
+
+```php
+public function mergeVisitorIntoUser(Cart $visitorCart, User $user): array
+{
+  if ($visitorCart->user_id !== null) {
+    throw ValidationException::withMessages([
+      'message' => 'Não é carrinho de visitante.'
+    ]);
+  }
+
+  $warnings = [];
+
+  return DB::transaction(function () use ($warnings, $user, $visitorCart) {
+    $userCart = Cart::where('user_id', $user->id)->lockForUpdate()->first();
+    if (!$userCart) {
+      $userCart = Cart::create(['user_id' => $user->id, 'token' => $this->generateToken()]);
+    }
+
+    $visitorItems = $visitorCart->items()->with('product')->get();
+
+    foreach ($visitorItems as $visitorItem) {
+        $product = Product::lockForUpdate()->find($visitorItem->product_id);
+        if (!$product || !$product->active || $product->stock < 1) {
+          if ($product) {
+              $warnings[] = "$product->name está indisponível, foi descartado.";
+          }
+          continue;
+        }
+        $exists = $userCart->items()->where('product_id', $visitorItem->product_id)->first();
+        if ($exists) {
+          $wanting = $exists->quantity + $visitorItem->quantity;
+          $newQuantity = min($wanting, $product->stock);
+          if ($newQuantity < $wanting) {
+            $warnings[] = "Quantidade de $product->name limitado ao estoque, $newQuantity";
+          }
+          $exists->quantity = $newQuantity;
+          $exists->save();
+        }
+        else {
+          $newQuantity = min($visitorItem->quantity, $product->stock);
+          $userCart->items()->create([
+            'product_id' => $visitorItem->product_id,
+            'quantity' => $newQuantity,
+          ]);
+        }
+      }
+      $this->deleteCart($visitorCart);
+      return ['cart' => $userCart, 'warnings' => $warnings];
+  });
+}
+```
+
+### Controllers
+
+#### AuthController
+
+```php
+public function __construct(
+  private AuthService $authService,
+  private CartService $cartService
+) {}
+
+public function mergeCart(Request $request, User $user): array
+{
+  $token = $request->header('X-Cart-Token') ?? null;
+  $cart = $this->cartService->findOrCreateForVisitor($token);
+  return $this->cartService->mergeVisitorIntoUser($cart, $user);
+}
+
+public function register(RegisterRequest $request)
+{
+  $user = $this->authService->register(
+    $request->validated(),
+    $request
+  );
+  $response = $this->mergeCart($request, $user);
+  return (new UserResource($user))
+    ->additional(['warnings' => $response['warnings']])
+    ->response()
+    ->setStatusCode(201)
+    ->header('Cache-Control', 'no-store')
+    ->header('X-Cart-Token', $response['cart']->token);;
+}
+
+public function login(LoginRequest $request)
+{
+  $user = $this->authService->login(
+    $request->validated(),
+    $request
+  );
+  $token = $request->header('X-Cart-Token') ?? null;
+  $currentCart = $this->cartService->getByToken($token);
+  $userCart = $this->cartService->getByUser($user);
+  $response = null;
+  if (!$currentCart) {
+    $response = $this->mergeCart($request, $user);
+  }
+  elseif ($currentCart->user_id === null) {
+    $response = $this->mergeCart($request, $user);
+  }
+  elseif ($currentCart->user_id !== $user->id || $userCart->token !== $token) {
+    throw ValidationException::withMessages([
+      'message' => 'Carrinho de outro usuário.'
+    ]);
+  }
+  return (new UserResource($user))
+    ->additional(['warnings' => $response['warnings'] ?? []])
+    ->response()
+    ->header('Cache-Control', 'no-store')
+    ->header('X-Cart-Token', (!$response) ? $userCart->token : $response['cart']->token);
+}
+```
+
+```php
+public function index(Request $request)
+{
+  $data = $request->validate([
+    'column'   => 'sometimes|in:name,price,created_at',
+    'order'    => 'sometimes|in:asc,desc',
+    'category' => 'sometimes|integer|nullable|exists:categories,id',
+    'q' => 'sometimes',
+  ]);
+  $column = $data['column'] ?? 'name';
+  $order = $data['order'] ?? 'asc';
+  $category = $data['category'] ?? null;
+  $search = $data['q'] ?? null;
+  $is_admin = $this->isAdmin($request->user());
+  return ProductResource::collection($this->productService->listAll($column, $order, $category, $search, $is_admin));
+}
+```
+
+### Routes
+
+`->middleware('throttle:6,1');` perguntaram isso aqui
+
+como faz admin/rota?
+
+```php
+Route::prefix('admin')
+ ->name('admin.')
+ ->middleware(['auth:sanctum'])
+ ->group(function () {
+  // rotas
+});
+```
+
+O ->name() aqui não faz sentido pois não usei views. Não existe motivo para nomear uma rota pra poder reutilizar sem ter que ficar mudando cada instância com as alterações que eu for fazendo.
+
+Eu poderia ter pego as roles do usuário pelas próprias rotas, evitaria de ter que verificar as permissões do usuário pela request toda hora.
+
 ## Front-End
 
+Essa foi uma das partes que eu mais deleguei para a IA, pois o tempo tava acabando e eu percebi que não tinha o Front, apesar de já ter o design teoricamente pronto.
+
+Por isso não vou comentar muito sobre o código. Existe melhorias notáveis a se fazer como componentização e etc. Mas a única parte importante a se comentar é a forma com que os cookies são utilizadas para fazer as chamadas da API.
+
+Mas antes é preciso entender como a autenticação é feita na api e se lembrar como o carrinho funciona (eu expliquei na seção do CartService):
+
+```ts
+import axios, {
+  type AxiosInstance,
+  type InternalAxiosRequestConfig,
+} from "axios";
+
+const CART_TOKEN_KEY = "enjoystick_cart_token";
+const api: AxiosInstance = axios.create({
+  baseURL: import.meta.env.VITE_API_URL,
+  withCredentials: true,
+  withXSRFToken: true,
+  headers: { Accept: "application/json" },
+});
+
+api.interceptors.request.use((config: InternalAxiosRequestConfig) => {
+  const token = localStorage.getItem(CART_TOKEN_KEY);
+  if (token) config.headers.set("X-Cart-Token", token);
+  return config;
+});
+
+api.interceptors.response.use((response) => {
+  const token = response.headers["x-cart-token"] as string | undefined;
+  if (token) localStorage.setItem(CART_TOKEN_KEY, token);
+  return response;
+});
+
+export async function refreshCsrf(): Promise<void> {
+  await api.get("/sanctum/csrf-cookie");
+}
+
+export default api;
+```
+
 ## Hospedagem
+
+## Planos futuros
