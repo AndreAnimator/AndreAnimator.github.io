@@ -47,7 +47,7 @@ Não vou descrever todas, mas as princípais regras de negócio que foram exigid
 - A criação de um pedido decrementa a quantidade no estoque, isso deve ser feito numa transação que retorna a quantidade ao normal se falhar.
 - Se o pedido for cancelado, a quantidade volta ao estoque.
 - Existe ordem para o status do pedido: aguardando pagamento → pago → enviado → entregue; e cancelado a partir de aguardando pagamento.
-- Não deve usar ponto flutuando pro calculo de preços. Sempre usar decimal (10, 1).
+- Não deve usar ponto flutuando pro calculo de preços. Sempre usar decimal (10, 2).
 - O produto que já pertencer a um pedido não pode ser excluído, usa-se apenas exclusão lógica nesse caso. (mais pra frente você vai ver que eu usei exclusão lógica pra tudo não só pra quando o produto tiver num pedido)
 
 ## Modelagem, migration, seeders
@@ -431,32 +431,7 @@ Repare nessa linha de código: `$cartItems = $cart->items()->with('product')->or
 
 #### CartService
 
-```php
-public function summary(Cart $cart): array
-{
-  $items = $cart->items()->with('product')->get();
-  $token = $cart->token;
-  $lines = [];
-  $total = 0;
-  $hasUnavailable = false;
-  foreach($items as $item) {
-    $product = $item->product;
-    $available = $product && $product->active && $product->stock > 0;
-    if (!$available) {
-      $hasUnavailable = true;
-    }
-    $subtotal = $available ? $product->price * $item->quantity : 0;
-    $total += $subtotal;
-    $lines[] = [$product->id, $product->name, $product->price, $item->quantity, $subtotal, $available, $item->id];
-  }
-  return [
-    'items' => $lines,
-    'token' => $token,
-    'total' => $total,
-    'hasUnavailableItems' => $hasUnavailable,
-  ];
-}
-```
+Na Service do Carrinho temos os métodos que possibilitam a principal regra de negócio definida: a mesclagem do carrinho de visitante com o carrinho de usuário.
 
 ```php
 public function resolve(?User $user, ?string $token)
@@ -464,6 +439,8 @@ public function resolve(?User $user, ?string $token)
   return $user ? $this->findOrCreateForUser($user) : $this->findOrCreateForVisitor($token);
 }
 ```
+
+Temos essa função auxiliar para determinar qual que é o tipo do carrinho que recebemos. Se passarmos um usuário como parâmetro, chamamos a função FindOrCreateForUser(). Se não, chamamos a função findOrCreateForVisitor().
 
 ```php
 public function findOrCreateForUser(User $user): Cart
@@ -479,6 +456,8 @@ public function findOrCreateForUser(User $user): Cart
   }
 }
 ```
+
+Aqui a explicação é simples e o nome da função é bem auto-explicativo. Procuramos um carrinho que tenha como dono o usuário passado como parâmetro. Se tiver carrinho, retornamos-o. Se não tiver, passamos por um bloco de try catch. Retornamos o carrinho que criamos para esse usuário e um novo token gerado. Se a exceção de UniqueContraintViolationException (tiver algum carrinho que o usuário seja dono), fazemos a busca desse carrinho também. Um pouquinho redundante, mas como não está dentro de uma transação há a possibilidade do usuário criar outro carrinho concorrentemente à essa operação, o que lançaria a exceção definida no catch.
 
 ```php
 public function findOrCreateForVisitor(?string $token): Cart
@@ -500,6 +479,8 @@ public function findOrCreateForVisitor(?string $token): Cart
   return $cart;
 }
 ```
+
+Essa função cria o carrinho para o visitante. Primeiro verificamos se algum token fornecido, se não, retornamos um novo carrinho para o visitante. Depois buscamos o carrinho pelo token. Se ele não existir, criamos um novo mas com outro token gerado. Se o carrinho buscado tiver um usuário, criamos outro carrinho pois esse carrinho não pertence a de um vistante. Se o fluxo não parou com nenhuma dessas verificações, retornamos o carrinho já existente com esse token.
 
 ```php
 public function mergeVisitorIntoUser(Cart $visitorCart, User $user): array
@@ -552,9 +533,48 @@ public function mergeVisitorIntoUser(Cart $visitorCart, User $user): array
 }
 ```
 
+É nessa função que acontece a mesclagem dos carrinhos, a principal regra de negócio do projeto. Essa regra é preciso que crie-se um carrinho para usuário visitante. Se esse usuário tiver adicionado algo ao seu carrinho de visitante e realizado login ou cadastro, o carrinho de visitante deve se mesclar ao carrinho que for criado para o usuário (no cadastro ou num login sem carrinho) ou ao carrinho que ele já possui (carrinho com ou sem items após logado).
+
+Explicando a função; primeiro verificamos se o carrinho de Visitante já possui dono, se possuir nós lançamos uma exceção de validação. Criamos uma transação. Buscamos o carrinho que o usuário é dono e trancamos esse item para que não ocorra alterações de fora. Se não existir, criamos um carrinho novo. Depois, pegamos os items do carrinho e percorremos eles. Precisamos fazer várias verificações e avisar o front dos items que foram retirados: aqueles que não estão ativados, não existirem mais no banco ou tiverem estoque menor que 1. Depois fazemos a verificação se esse produto existe no carrinho e somamos a quantidade que já existia com a nova quantidade. Se a quantidade ultrapassar a quantidade em estoque avisamos o front que ela foi limitada ao estoque. Se não existir o produto no carrinho pegamos a quantidade minima entre a quantidade fornecida e a quantidade no estoque (pra limitar ao estoque) e depois é só criar o novo item com esse valor e o id do produto no carrinho do usuário. No final, antes de retornamos a função nós deletamos o carrinho de visitante.
+
+```php
+public function summary(Cart $cart): array
+{
+  $items = $cart->items()->with('product')->get();
+  $token = $cart->token;
+  $lines = [];
+  $total = 0;
+  $hasUnavailable = false;
+  foreach($items as $item) {
+    $product = $item->product;
+    $available = $product && $product->active && $product->stock > 0;
+    if (!$available) {
+      $hasUnavailable = true;
+    }
+    $subtotal = $available ? $product->price * $item->quantity : 0;
+    $total += $subtotal;
+    $lines[] = [$product->id, $product->name, $product->price, $item->quantity, $subtotal, $available, $item->id];
+  }
+  return [
+    'items' => $lines,
+    'token' => $token,
+    'total' => $total,
+    'hasUnavailableItems' => $hasUnavailable,
+  ];
+}
+```
+
+Esse trecho de código só é importante pois o Front precisa saber quais os items estão no carrinho, o valor do total e os items que possam estar indisponíveis. Mas eu não defini uma Resource para fazer uso de todos esses campos, por isso é só um array simples.
+
+Detalhando o trecho de código temos os items do carrinho, o token do carrinho, a inicialização de um array das linhas com as informações que vão ser mostradas no front, o total, e uma variável para nos contar se tem algum item indisponível. Depois percorremos os items, checamos se está disponível, calculamos o subtotal e o total, criamos a linha com o id do produto, nome do produto, preço do produto, subtotal, disponibilidade e o id do item. Depois de terminar de percorrer os items do carrinho, retornamos as linhas, o token, o total e se há algum item indisponível.
+
 ### Controllers
 
+Controllers processam uma requisição enviada ao servidor, validamos se o que foi enviado está em um formato válido, depois chama sua respectiva service que opera ou busca pelo recurso pedido e então retorna sua response com o objeto tratado para fora do servidor.
+
 #### AuthController
+
+Apesar do auth:sanctum criar o controller de autenticação automaticamente já feita, algumas coisas foram alteradas para que o mesclagem de carrinhos funcionasse.
 
 ```php
 public function __construct(
@@ -613,6 +633,25 @@ public function login(LoginRequest $request)
 }
 ```
 
+Logo quando rodamos esse controller precisamos instanciar a service de Carrinhos também, não só a de autenticação.
+
+Depois temos a função que faz a junção dos carrinhos de visitante e de usuário. Primeiro verificamos se o token fornecido é nulo ou não e chamamos a função de busca da service por carrinho de visitante, que como vimos previamente, cria um novo se o token estiver nulo ou pertencer a alguém, ou retorna o carrinho corretamente se já assistir um carrinho com aquele token. Com esse carrinho em mãos, chamamos a função de mescla de carrinho da Service passando o carrinho do visitante e o usuário como parâmetros.
+
+Agora repare no cadastro, após o cadastro ter sido feito e o carrinho mesclado foi preciso montar a resposta de uma forma que funcionasse pro front, pois ele precisa do token do carrinho, os avisos, e o usuário.
+
+```php
+return (new UserResource($user))
+  ->additional(['warnings' => $response['warnings']])
+  ->response()
+  ->setStatusCode(201)
+  ->header('Cache-Control', 'no-store')
+  ->header('X-Cart-Token', $response['cart']->token);;
+```
+
+Adicionamos os avisos (que definimos na service quais eram como tinhamos visto) como um campo adicional ao Resource do usuário. Fizemos com que o código de resposta fosse 201 só para garantir, acho que deve ter sido outro código quando testei e na documentação tava escrito que precisava ser 201, pelo menos garante que seja o código certo. Aí definimos os Header da resposta. O de Cache-Control: no-Store é preciso pra fazer o método de autenticação que escolhemos funcionar. E o header X-Cart-Token é o header onde armazenamos o token do carrinho.
+
+No login segue uma lógica parecida, mas fiz umas verificações para realizar a mesclagem. Primeiro se não tivermos carrinho de visitante, a mesclagem vai criar e não vai mudar nada no carrinho do usuário, até mesmo se o usuário não tiver carrinho a Service lida com isso. Se o tokena atual não tiver nenhum usuário como dono significa que é de visitante, com isso fazemos a mesclagem dos carrinhos. Se a mesclagem não for feita até esse moment e o dono dos carrinhos se diferenciarem e os tokens de visitante e de usuário também, então lançamos uma exceção de validação avisando que o Carrinho do Token é de outro usuário. Perceba que response pode ser nulo, então não podemos fazer somente $response['cart']->token para pegarmos o token do carrinho e adicionar ao header. Por isso temos a seguinte linha: `header('X-Cart-Token', (!$response) ? $userCart->token : $response['cart']->token);`. Se response for nulo, então a mesclagem não foi feito e o usuário já tem um carrinho o qual pegamos seu token. Se não, pegamos o token do novo carrinho feito pela mesclagem dos carrinhos.
+
 ```php
 public function index(Request $request)
 {
@@ -631,11 +670,42 @@ public function index(Request $request)
 }
 ```
 
+Essa função foi feita assim pois eu não descobri como que pegava parâmetros de URL com uma Request customizada. Aí a validação ficou manualmente, e cada um dos campos de valores (column, order, category, q) corresponde a uma parte da url, exemplo: api/products?q=xbox. q é o campo de preenchimento e xbox é o valor preenchido. Na service que a gente já olhou ele vai procurar por produtos que possuem nomes parecidos com "xbox."
+
+Também é importante notar a função isAdmin(). É uma função auxiliar que criei em um arquivo separado que retorna se aquele usuário passado por parâmetro é ou não um admin. Como eu não fiz a separação de papéis nas rotas essa foi a solução que achei. Toda request tem o usuário, é só verificar a role desse usuário quado recebemos a request no controller.
+
+Durante a apresentação me perguntaram se a filtragem que eu tinha feito para os pedidos foi implementada só no front ou no back. No momento, no nervosismo, eu acabei respondendo que foi só no front, mas era óbvio que tava sendo tratado na realidade no backend. A filtragem dos pedidos foi feito de forma semelhante a esse dos produtos, mudando só alguns parâmetros de busca refletindo as necessidades do administrador.
+
 ### Routes
 
-`->middleware('throttle:6,1');` perguntaram isso aqui
+Nas rotas é onde definimos as URI permitidas do Servidor e a qual método do controller elas estão atreladas.
 
-como faz admin/rota?
+Não vou entrar muito em detalhes pois todos seguem o mesmo padrão:
+
+```php
+Route::get    ('/addresses', [AddressController::class, 'index']);
+```
+
+O método da requisição (GET, PUT, DELETE etc), a URI e o Controller com os métodos com o acesso permitido por essa rota.
+Só diferencia quando eu uso asssim:
+
+```php
+Route::apiResource('categories', CategoryController::class)
+                ->whereNumber('category');
+```
+
+Que é quando eu faço uso de um CRUD por inteiro em uma URI. Então o apiResource atrela automaticamente os métodos do CRUD com as funções do Controller.
+O ->whereNumber('category') é a forma que definimos como fazer a busca de um recurso específico, nesse caso como exemplo: categories/1. Essa URI vai nos mostrar a categoria de ID 1 e etc.
+
+Durante a apresentação me perguntaram sobre esse método que estava nas rotas de autenticação:
+
+`->middleware('throttle:6,1');`
+
+É a forma que declaramos um Rate Limiter numa rota para que evite alguém ou faça DDoS ou faça force brute. Nesse caso o usuário tem um limite de 6 tentativas por minuto nessa rota. Eu não lembro se eu refleti os avisos no front. Na hora eu respondi o que fazia certinho, mas falei que a escolha foi feita por causa do material de estudo hehe.
+
+Na documentação pedia para que as rotas de admin tivessem como prefixo 'admin', tipo: admin/produtos. Como eu fiz isso?
+
+Assim:
 
 ```php
 Route::prefix('admin')
@@ -646,17 +716,30 @@ Route::prefix('admin')
 });
 ```
 
-O ->name() aqui não faz sentido pois não usei views. Não existe motivo para nomear uma rota pra poder reutilizar sem ter que ficar mudando cada instância com as alterações que eu for fazendo.
+É simples pois é só agrupar as rotas com group() e usamos a função prefix() para decidir o que vem antes da URI da rota especifica. O middleware() serve para explicitar que o acesso a essas rotas necessitam de autenticação.
 
-Eu poderia ter pego as roles do usuário pelas próprias rotas, evitaria de ter que verificar as permissões do usuário pela request toda hora.
+O ->name() aqui não faz sentido pois não usei as views padrão de laravel. Não existe motivo para nomear uma rota pra poder reutilizar sem ter que ficar mudando cada instância com as alterações que eu for fazendo. Pense, se eu quisesse mudar a rota de admin para ser administrador em vez de admin, se eu usasse a vieew do laravel eu ia ter que renomear manualmente admin para administrador. Com o name, eu poderia mudar a rota para administrador a na view fazer só o uso do name sem problemas, pois a mudança já refletiria para o name. Mas como eu fiz o front fora do laravel, acabou que essa escolha não fez sentido manter.
+
+Eu poderia ter pego as roles do usuário pelas próprias rotas, evitaria de ter que verificar as permissões do usuário pela request toda hora que nem eu mostrei anteriormente.
 
 ## Front-End
 
-Essa foi uma das partes que eu mais deleguei para a IA, pois o tempo tava acabando e eu percebi que não tinha o Front, apesar de já ter o design teoricamente pronto.
+Essa foi uma das partes que eu mais deleguei para a IA, pois o tempo tava acabando e eu percebi que não tinha o Front, apesar de já ter o design boa parte pronto.
 
-Por isso não vou comentar muito sobre o código. Existe melhorias notáveis a se fazer como componentização e etc. Mas a única parte importante a se comentar é a forma com que os cookies são utilizadas para fazer as chamadas da API.
+Por isso não vou comentar muito sobre o código. Existe melhorias notáveis a se fazer como componentização e etc. Mas a única parte importante a se comentar é a forma com que os cookies são utilizados para fazer as chamadas da API.
 
 Mas antes é preciso entender como a autenticação é feita na api e se lembrar como o carrinho funciona (eu expliquei na seção do CartService):
+
+A forma com que o login funciona é por meio de cookies. Quando realizamos um login enviamos um cookie como resposta. Quando o usuário quer fazer acesso a algum recurso, verificamos se o cookie fornecido é o que está autenticado no servidor antes de entregar o recurso. Essa é um formato ideal para fazer autenticação em amplicações que dividem o mesmo domínio, que é o caso desse projeto; um mono repo com a api e o front-end funcionando no mesmo domínio.
+
+De uma forma mais prática, a autenticação funciona da seguinte maneira:
+
+- Pedimos um cookie para o servidor com /sanctum/csrf-cookie.
+- Com esse cookie podemos fazer o login, que nos retornará um cookie autenticado.
+- Com esse cookie autenticado ganhamos acesso às rotas protegidas do servidor.
+- Esse cookie autenticado representa o usuário no servidor, por isso toda vez que enviamos alguma request podemos acessar informações do usuário que pediu a requisição.
+
+Para fazer isso no front fazemos uso de algo chamado Interceptors. Configurações que atribuímos a uma instância do axios (biblioteca responsável por chamadas da api). Reutilizamos essa instância em todo o código para evitar que façamos a configuração manual em toda chamda da API pelo front.
 
 ```ts
 import axios, {
@@ -691,6 +774,145 @@ export async function refreshCsrf(): Promise<void> {
 export default api;
 ```
 
+Nesse código criamos uma instância do axios com as seguintes configurações:
+baseURL definida pelo valor na variável de ambiiente.
+Definimos withCredentials e withXSRFToken como verdadeiro.
+E adicionamos o header: accept: "application/json".
+Tudo isso é o necessário para as chamadas da api.
+
+Depois configuramos como as request e as responses funcionarão:
+Na request, temos que obter o token armezenado nos cookies de navegador, e ai configuramos o header do carrinho (X-Cart-Token) para ser o valor desse token.
+
+Na response, nós pegamos o token do header da resposta. Se tiver algum valor, armazenamos nos cookies de navegador.
+
+Legal, mas até aí eu expliquei a configuração do axios e só como os cookies do carrinho são alterados automaticamente entre requests e responses, como que você faz uso do csrf-cookie daí?
+
+É simples, é só chamar refreshCsrf antes de login(), logout() e register(). Tipo assim:
+
+```ts
+export interface RegisterPayload {
+  name: string;
+  email: string;
+  password: string;
+  password_confirmation: string;
+}
+export async function register(
+  payload: RegisterPayload,
+): Promise<UserEnvelope> {
+  await refreshCsrf();
+  const { data } = await api.post<UserEnvelope>("/api/register", payload);
+  return data;
+}
+```
+
+Botei o payload só pra ficar claro o que é.
+
+Eu acho que tem um bug por causa de eu só usar o refreshCsrf em login(), logout() e register(), mas não investiguei a fundo ainda.
+
+## Docker
+
+Docker é uma ferramenta poderosa de conteinarização. Um dos principais usos de projeto, além de rodar o projeto em versões fixas, foi pra criar um servidor Proxy entre o Front e a API pra eles serem da mesma origem. O build é feito de cada parte da aplicação e ambos os serviços rodados em um mesmo servidor para eles terem a mesma origem, e então esse servidor vai agir como um serviço só. É essa configuração do Docker que permitiu a hospedagem dos dois serviços em uma mesma origem.
+
+Com mais detalhes:
+
+O dockerignore:
+
+```
+**/node_modules
+**/vendor
+**/.env
+**/.git
+**/storage/logs/*
+```
+
+A configuração do docker ficou assim:
+
+```DOCKER
+# ---------- Estágio 1: build do front ----------
+FROM node:22-alpine AS frontend
+WORKDIR /app
+COPY front/package*.json ./
+RUN npm install
+COPY front/ ./
+RUN npm run build
+
+# ---------- Estágio 2: dependências da API ----------
+FROM composer:2 AS vendor
+WORKDIR /app
+COPY api/ ./
+RUN composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
+
+# ---------- Estágio 3: imagem final (PHP-FPM + Nginx) ----------
+FROM php:8.4-fpm-trixie AS final
+
+# Instala Nginx e extensões necessárias para o Laravel
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        nginx \
+        libzip-dev \
+    && docker-php-ext-install pdo_mysql zip bcmath opcache \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Código da API (com vendor já instalado)
+WORKDIR /var/www/api
+COPY api/ ./
+COPY --from=vendor /app/vendor ./vendor
+
+# Front compilado
+COPY --from=frontend /app/dist /usr/share/nginx/html
+
+# Certificado CA do Aiven
+COPY docker/ca.pem /etc/ssl/certs/ca.pem
+
+# Configuração do Nginx e script de entrada
+COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+# Permissões de storage/cache do Laravel
+RUN chown -R www-data:www-data /var/www/api/storage /var/www/api/bootstrap/cache
+
+EXPOSE 80
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+```
+
+Como já tá comentado com uma explicação não vou entrar tão em detalhes assim, mas a ideia geral deve dar pra entender.
+
 ## Hospedagem
 
+Como diferencial para obter mais nota tivemos o desafio de hospedar a aplicação por inteiro.
+Eu fiz a hospedagem no dia da véspera de apresentação e tive sorte de ter dado tudo certo. Infelizmente pedi ajuda da AI para configurar meu Docker de proxy, mas as configurações dos serviçoes foram tranquilas.
+Era o que eu queria dizer, se não fosse tão difícil achar algum serviço que hospedasse meu banco de dados.
+
+A API e o frontend foram hospedados no render. Foi preciso só fazer as configurações de ambiente e o repositório. Aí marquei que o build deveria ser feito com o dockerfile da raíz do projeto. O professor tinha instruído da gente fazer uma imagem de docker e mandado pro DockerHub, mas eu achei desnecessário na hora.
+
+Mas o que eu mais bati foi achar algum serviço para hospedar o banco de dados, pois eu quis insistir em usar MySql em vez de postgres.
+Primeiro eu tentei no TiDB, mas na documentação eles jurava que tinha um console no navegador e não tinha. Eu consegui fazer conectar, mas ele não conseguia criar um banco de dados automaticamente. Por isso a falta do console me desanimou e fui pra outro. Depois tentei com o Aiven e essa foi minha escolha final, mesmo que o suporte ao MySQL deixe de existir em dezembro, daqui a pouco!! Foi o que o professor tinha utilizado na aula mas eu não testei de primeira justamente pela falta de suporte ao MySql. Baixei o MySQL WorkBench para fazer a conexão com o banco de dados no Aiven, pois também não fornecia console no navegador. Pelo menos eles avisaram que não tinha, diferente do TiDB. Tive que mandar minhas migrations pra uma IA pra virar SQL puro. Não é uma boa prática rodar as migrations toda vez que builda o projeto pois ia resetar o banco de dados por inteiro toda vez que uma nova versão fosse feita. As migrations só servem pra testar localmente na essência. Com o SQL puro deu tudo certo e finalmente consegui hostear o projeto por inteiro. :D
+
+Talvez o código SQL que eu usei pra migrar pro Aiven esteja até no repositório se fuçarem kk.......
+
+Meu docker local quebrou na tentativa de fazer a hospedagem, só o de produção tá funcionando.
+
+Depois disso veio outro problema. Isso foi depois da apresentação, quando tava deixando bonitinho o projeto rodando pra fazer esse post.
+O Swagger não tava podendo ser acessado pelo Render. Aí eu pensei, poxa eu fiz um sub-dominio do blog pra ser só sobre a documentação dos meus projetos, por que não tento por lá? O site de documentação é feito com o Astro Starlight. Tentei fazer uso de todos os Plugins que convertiam OpenAPI para páginas do Starlight, mas os parsers nunca entendiam o meu arquivo por completo. O mais próximo foi o plugin Scalar pro Starlight. Mas é tipo um outro aplicativo por completo rodando no Starlight. Ou seja, as configurações que fiz no Starlight não conversavam com a do Scalar. Depois disso eu pensei, "poxa o Swagger é literalmente só uma página HTML estática, é só hospedar em outro github pages." E foi o que eu fiz. Eu só tenho que tirar a configuração de origin-strict: true da API pra ver se funciona, mas esperançosamente eu consigo fazer isso ainda hoje.
+
 ## Planos futuros
+
+Essa foi minha jornada desenvolvendo esse projeto. Foi muito legal e divertido, aprendi muito fazendo, resolvendo bugs e pedindo ajuda pros outros. Espero que eu consiga aplicar tudo que eu aprendi nesses 3 meses nos meus outros projetos, vai ser meu objetivo de 2027! Vou fazer o máximo pra documentar o que eu faço aqui no meu blog.
+
+Mas mesmo com tudo isso de aprendizado, muitas coisas foram deixadas de lado como vocês puderam ler. Então vou listar o que eu quero fazer pra ficar 100% satisfeito com esse projeto:
+
+- [ ] Aplicar as regras de boa prática pra [performance do BACKEND](https://roadmap.sh/backend-performance-best-practices), [segurança de API](https://roadmap.sh/api-security-best-practices) e [performance de frontened](https://roadmap.sh/frontend-performance-best-practices) pelo roadmap.sh
+- [ ] Criar testes pro PHP usando PHPtest (ou outra biblioteca que eu descubrir) pra API, e testes pro Front usando NodeTester e Playwright.
+- [ ] Testar e debugar o Front-End devidamente.
+- [ ] Componentizar e procurar outras melhorias de boas-práticas pro front-end segundo esse [repo aqui](https://github.com/thedaviddias/Front-End-Design-Checklist). Eu sei que falta alguns aria-label e alt-text, sem contar que a navegação pelo teclado não funciona.
+- [ ] Adicionar cache do Redis.
+- [ ] Procurar como fazer Benchmarks para poder documentar melhorias em desempenho e otimização.
+- [ ] Criar um serviço pra fazer ping no site no Render a cada 5 ou 10 minutos pra manter o site sempre online.
+- [ ] Mudar configuração same_site da API pro Swagger poder funcionar.
+- [ ] Padronizar algumas coisas que faltou padronizar (mensagens de erro serem em inglês ou português é um exemplo).
+- [ ] Criar as Responses e Requests que faltaram e fazer uso delas.
+- [ ] Usar parâmetros de URI na Request personalizada.
+- [ ] Fazer determinação de papéis nas rotas e não pelas requests.
+- [ ] Migrar o banco de dados MySQL para o PostgresSQL.
+- [ ] Refatorar o código onde for preciso.
